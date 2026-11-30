@@ -1,0 +1,775 @@
+name: Build XAU/USD MT5 APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+
+      - name: Initialize Flutter project and dependencies
+        run: |
+          if [ ! -f pubspec.yaml ]; then
+            flutter create --org com.example.xaumt5 --project-name xau_mt5_bot .
+          fi
+          flutter pub add http shared_preferences
+
+      - name: Prepare cover image asset
+        run: |
+          mkdir -p assets/images
+          if [ -f "1000468615.png" ]; then
+            cp "1000468615.png" assets/images/cover_bot.png
+          elif [ -f "cover_bot.png" ]; then
+            cp "cover_bot.png" assets/images/cover_bot.png
+          fi
+          python3 -c '
+          p = "pubspec.yaml"
+          txt = open(p).read()
+          if "assets/images/cover_bot.png" not in txt:
+              if "  assets:" in txt:
+                  txt = txt.replace("  assets:", "  assets:\n    - assets/images/cover_bot.png", 1)
+              elif "flutter:" in txt:
+                  txt = txt.replace("flutter:", "flutter:\n  assets:\n    - assets/images/cover_bot.png", 1)
+              open(p, "w").write(txt)
+          '
+
+      - name: Write lib/main.dart
+        run: |
+          mkdir -p lib
+          cat << 'EOF' > lib/main.dart
+import 'dart:convert';
+import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
+
+void main() {
+  runApp(const XauMt5App());
+}
+
+class XauMt5App extends StatelessWidget {
+  const XauMt5App({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'XAU/USD MT5 Controller',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData.dark().copyWith(
+        scaffoldBackgroundColor: const Color(0xFF0F1115),
+        cardColor: const Color(0xFF161920),
+        colorScheme: const ColorScheme.dark(
+          primary: Color(0xFFD4AF37),
+          secondary: Color(0xFF00E676),
+          surface: Color(0xFF161920),
+        ),
+      ),
+      home: const MainShell(),
+    );
+  }
+}
+
+class BotConfig {
+  final String workerUrl;
+  final String bridgeSecret;
+  final double defaultLots;
+
+  BotConfig({
+    required this.workerUrl,
+    required this.bridgeSecret,
+    required this.defaultLots,
+  });
+
+  static Future<BotConfig> load() async {
+    final prefs = await SharedPreferences.getInstance();
+    return BotConfig(
+      workerUrl: prefs.getString('workerUrl') ?? '',
+      bridgeSecret: prefs.getString('bridgeSecret') ?? '',
+      defaultLots: prefs.getDouble('defaultLots') ?? 0.01,
+    );
+  }
+
+  Future<void> save() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('workerUrl', workerUrl.trim().replaceAll(RegExp(r'/+\\$'), ''));
+    await prefs.setString('bridgeSecret', bridgeSecret.trim());
+    await prefs.setDouble('defaultLots', defaultLots);
+  }
+}
+
+class WorkerClient {
+  final BotConfig config;
+  WorkerClient(this.config);
+
+  Map<String, String> get _headers => {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer \\${config.bridgeSecret}',
+      };
+
+  Future<Map<String, dynamic>> getStatus() async {
+    final res = await http.get(Uri.parse('\\${config.workerUrl}/status'), headers: _headers);
+    if (res.statusCode != 200) throw Exception('Error /status (\\${res.statusCode})');
+    return jsonDecode(res.body) as Map<String, dynamic>;
+  }
+
+  Future<Map<String, dynamic>> getAccountAndPositions() async {
+    final res = await http.get(Uri.parse('\\${config.workerUrl}/account'), headers: _headers);
+    if (res.statusCode != 200) throw Exception('Error /account (\\${res.statusCode})');
+    return jsonDecode(res.body) as Map<String, dynamic>;
+  }
+
+  Future<void> setAutoExecute(bool enabled) async {
+    final res = await http.post(
+      Uri.parse('\\${config.workerUrl}/config'),
+      headers: _headers,
+      body: jsonEncode({'autoExecute': enabled}),
+    );
+    if (res.statusCode != 200) throw Exception('Error /config (\\${res.statusCode})');
+  }
+
+  Future<void> closePosition(String positionId) async {
+    final res = await http.post(
+      Uri.parse('\\${config.workerUrl}/close-position'),
+      headers: _headers,
+      body: jsonEncode({'positionId': positionId}),
+    );
+    if (res.statusCode != 200) throw Exception('Error cerrando posición (\\${res.statusCode})');
+  }
+}
+
+class MainShell extends StatefulWidget {
+  const MainShell({super.key});
+  @override
+  State<MainShell> createState() => _MainShellState();
+}
+
+class _MainShellState extends State<MainShell> {
+  int _index = 0;
+  BotConfig _config = BotConfig(workerUrl: '', bridgeSecret: '', defaultLots: 0.01);
+
+  @override
+  void initState() {
+    super.initState();
+    BotConfig.load().then((loaded) => setState(() => _config = loaded));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final pages = [
+      DashboardScreen(config: _config, onOpenSettings: () => setState(() => _index = 2)),
+      PositionsScreen(config: _config),
+      SettingsScreen(
+        config: _config,
+        onSaved: (updated) => setState(() {
+          _config = updated;
+          _index = 0;
+        }),
+      ),
+    ];
+
+    return Scaffold(
+      body: SafeArea(child: pages[_index]),
+      bottomNavigationBar: NavigationBarTheme(
+        data: NavigationBarThemeData(
+          backgroundColor: const Color(0xFF0C0E12),
+          indicatorColor: const Color(0xFFD4AF37).withValues(alpha: 0.15),
+          labelTextStyle: WidgetStateProperty.all(
+            const TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: Colors.white70),
+          ),
+        ),
+        child: NavigationBar(
+          selectedIndex: _index,
+          onDestinationSelected: (i) => setState(() => _index = i),
+          destinations: const [
+            NavigationDestination(
+              icon: Icon(Icons.blur_on, color: Color(0xFFD4AF37)),
+              selectedIcon: Icon(Icons.blur_on, color: Color(0xFFD4AF37)),
+              label: 'Bot',
+            ),
+            NavigationDestination(
+              icon: Icon(Icons.account_balance_wallet_outlined, color: Colors.white54),
+              selectedIcon: Icon(Icons.account_balance_wallet, color: Color(0xFFD4AF37)),
+              label: 'Posiciones',
+            ),
+            NavigationDestination(
+              icon: Icon(Icons.tune, color: Colors.white54),
+              selectedIcon: Icon(Icons.tune, color: Color(0xFFD4AF37)),
+              label: 'Ajustes',
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class DashboardScreen extends StatefulWidget {
+  final BotConfig config;
+  final VoidCallback onOpenSettings;
+  const DashboardScreen({super.key, required this.config, required this.onOpenSettings});
+  @override
+  State<DashboardScreen> createState() => _DashboardScreenState();
+}
+
+class _DashboardScreenState extends State<DashboardScreen> {
+  bool _loading = false;
+  String? _error;
+  bool _autoExecute = false;
+  String _lastRun = 'Sin datos';
+  double _balance = 0, _equity = 0, _freeMargin = 0;
+  List<dynamic> _logs = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _refreshAll();
+  }
+
+  @override
+  void didUpdateWidget(covariant DashboardScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.config.workerUrl != widget.config.workerUrl ||
+        oldWidget.config.bridgeSecret != widget.config.bridgeSecret) {
+      _refreshAll();
+    }
+  }
+
+  Future<void> _refreshAll() async {
+    if (widget.config.workerUrl.isEmpty || widget.config.bridgeSecret.isEmpty) {
+      setState(() => _error = 'Configura tu Worker en Ajustes para enlazar el bot');
+      return;
+    }
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final client = WorkerClient(widget.config);
+      final status = await client.getStatus();
+      final accData = await client.getAccountAndPositions();
+      final acc = (accData['account'] as Map<String, dynamic>?) ?? {};
+      setState(() {
+        _autoExecute = status['autoExecute'] == true;
+        _lastRun = (status['lastRunAt'] ?? 'Sin registro').toString();
+        _logs = (status['logs'] as List<dynamic>?) ?? [];
+        _balance = ((acc['balance'] ?? 0) as num).toDouble();
+        _equity = ((acc['equity'] ?? 0) as num).toDouble();
+        _freeMargin = ((acc['freeMargin'] ?? 0) as num).toDouble();
+      });
+    } catch (e) {
+      setState(() => _error = 'Error de conexión. Revisa tu Worker y el Secreto.');
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _toggleAuto(bool val) async {
+    try {
+      await WorkerClient(widget.config).setAutoExecute(val);
+      setState(() => _autoExecute = val);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Error al cambiar estado')));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return RefreshIndicator(
+      onRefresh: _refreshAll,
+      color: const Color(0xFFD4AF37),
+      child: ListView(
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Container(
+                width: 72,
+                height: 72,
+                decoration: BoxDecoration(
+                  color: const Color(0xFF161920),
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: const Color(0xFFD4AF37).withValues(alpha: 0.3), width: 1),
+                ),
+                padding: const EdgeInsets.all(4),
+                child: Image.asset(
+                  'assets/images/cover_bot.png',
+                  errorBuilder: (context, _, __) => const Icon(
+                    Icons.android,
+                    color: Color(0xFFD4AF37),
+                    size: 38,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 16),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'XAU/USD',
+                      style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold, letterSpacing: 0.5),
+                    ),
+                    const Text(
+                      'MT5 Controller',
+                      style: TextStyle(fontSize: 16, color: Colors.white70),
+                    ),
+                    const SizedBox(height: 4),
+                    Row(
+                      children: [
+                        Container(
+                          width: 8,
+                          height: 8,
+                          decoration: BoxDecoration(
+                            color: _autoExecute ? const Color(0xFF00E676) : Colors.redAccent,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          _autoExecute ? 'BOT ACTIVO 24/7' : 'BOT EN PAUSA',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.bold,
+                            color: _autoExecute ? const Color(0xFF00E676) : Colors.redAccent,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                onPressed: _loading ? null : _refreshAll,
+                icon: const Icon(Icons.refresh, color: Colors.white70),
+              ),
+            ],
+          ),
+          const SizedBox(height: 24),
+          if (_error != null) ...[
+            Container(
+              decoration: BoxDecoration(
+                color: Colors.red.withValues(alpha: 0.08),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: Colors.redAccent.withValues(alpha: 0.2)),
+              ),
+              padding: const EdgeInsets.all(16),
+              margin: const EdgeInsets.only(bottom: 20),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(_error!, style: const TextStyle(color: Colors.redAccent, fontSize: 13, height: 1.4)),
+                  const SizedBox(height: 8),
+                  GestureDetector(
+                    onTap: widget.onOpenSettings,
+                    child: const Text(
+                      'Abrir Ajustes',
+                      style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          const Text(
+            'CUENTA MT5',
+            style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: Colors.white38, letterSpacing: 1.2),
+          ),
+          const SizedBox(height: 12),
+          Container(
+            decoration: BoxDecoration(
+              color: const Color(0xFF161920),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: Colors.white.withValues(alpha: 0.03)),
+            ),
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('Balance', style: TextStyle(color: Colors.white54, fontSize: 13)),
+                const SizedBox(height: 6),
+                Text(
+                  '\\\$\\${_balance.toStringAsFixed(2)} USD',
+                  style: const TextStyle(
+                    fontSize: 28,
+                    fontWeight: FontWeight.w700,
+                    color: Color(0xFFD4AF37),
+                    letterSpacing: -0.5,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: _MetricCard(title: 'Equity', value: '\\\$\\${_equity.toStringAsFixed(2)}'),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: _MetricCard(title: 'Margen Libre', value: '\\\$\\${_freeMargin.toStringAsFixed(2)}'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 24),
+          const Text(
+            'CONFIGURACIÓN DEL MOTOR',
+            style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: Colors.white38, letterSpacing: 1.2),
+          ),
+          const SizedBox(height: 12),
+          Container(
+            decoration: BoxDecoration(
+              color: const Color(0xFF161920),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: Colors.white.withValues(alpha: 0.03)),
+            ),
+            child: SwitchListTile(
+              activeThumbColor: const Color(0xFF00E676),
+              title: const Text('Auto-Ejecución 24/7', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+              subtitle: Text('Último ciclo: \\${_lastRun.split("T").last.split(".").first}', style: const TextStyle(fontSize: 11)),
+              value: _autoExecute,
+              onChanged: _toggleAuto,
+            ),
+          ),
+          const SizedBox(height: 24),
+          const Text(
+            'LOGS DEL BOT EN SEGUNDO PLANO',
+            style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: Colors.white38, letterSpacing: 1.2),
+          ),
+          const SizedBox(height: 12),
+          Container(
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: const Color(0xFF0C0E12),
+              borderRadius: BorderRadius.circular(16),
+            ),
+            child: _logs.isEmpty
+                ? const Text(
+                    'No hay registros recientes',
+                    style: TextStyle(fontSize: 12, color: Colors.white24),
+                  )
+                : Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: _logs.take(5).map(
+                      (entry) {
+                        final logText = entry.toString();
+                        return Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 4),
+                          child: Text(
+                            logText,
+                            style: const TextStyle(
+                              fontSize: 11,
+                              color: Colors.white60,
+                              fontFamily: 'monospace',
+                            ),
+                          ),
+                        );
+                      },
+                    ).toList(),
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _MetricCard extends StatelessWidget {
+  final String title, value;
+  const _MetricCard({required this.title, required this.value});
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      decoration: BoxDecoration(
+        color: const Color(0xFF161920),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.03)),
+      ),
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(title, style: const TextStyle(color: Colors.white38, fontSize: 11, fontWeight: FontWeight.bold)),
+          const SizedBox(height: 6),
+          Text(value, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Colors.white)),
+        ],
+      ),
+    );
+  }
+}
+
+class PositionsScreen extends StatefulWidget {
+  final BotConfig config;
+  const PositionsScreen({super.key, required this.config});
+  @override
+  State<PositionsScreen> createState() => _PositionsScreenState();
+}
+
+class _PositionsScreenState extends State<PositionsScreen> {
+  List<dynamic> _positions = [];
+  bool _loading = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadPositions();
+  }
+
+  Future<void> _loadPositions() async {
+    if (widget.config.workerUrl.isEmpty || widget.config.bridgeSecret.isEmpty) return;
+    setState(() => _loading = true);
+    try {
+      final data = await WorkerClient(widget.config).getAccountAndPositions();
+      setState(() => _positions = (data['positions'] as List<dynamic>?) ?? []);
+    } catch (_) {
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _close(String id) async {
+    try {
+      await WorkerClient(widget.config).closePosition(id);
+      await _loadPositions();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('No se pudo cerrar la posición')));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return RefreshIndicator(
+      onRefresh: _loadPositions,
+      color: const Color(0xFFD4AF37),
+      child: ListView(
+        padding: const EdgeInsets.all(20),
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              const Text(
+                'POSICIONES EN MT5',
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: Colors.white38, letterSpacing: 1.2),
+              ),
+              IconButton(onPressed: _loading ? null : _loadPositions, icon: const Icon(Icons.sync, size: 18)),
+            ],
+          ),
+          const SizedBox(height: 12),
+          if (_loading && _positions.isEmpty)
+            const Center(
+              child: Padding(
+                padding: EdgeInsets.symmetric(vertical: 40),
+                child: CircularProgressIndicator(color: Color(0xFFD4AF37)),
+              ),
+            )
+          else if (_positions.isEmpty)
+            Container(
+              padding: const EdgeInsets.symmetric(vertical: 40),
+              alignment: Alignment.center,
+              child: const Text('Sin trades abiertos en XAU/USD', style: TextStyle(color: Colors.white24, fontSize: 13)),
+            )
+          else
+            ..._positions.map((item) {
+              final p = item as Map<String, dynamic>;
+              final id = (p['id'] ?? '').toString();
+              final symbol = (p['symbol'] ?? 'XAUUSD').toString();
+              final type = (p['type'] ?? '').toString();
+              final vol = (p['volume'] ?? 0).toString();
+              final profit = ((p['profit'] ?? 0) as num).toDouble();
+              final isBuy = type.toUpperCase().contains('BUY');
+
+              return Container(
+                margin: const EdgeInsets.only(bottom: 12),
+                padding: const EdgeInsets.all(16),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF161920),
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: Colors.white.withValues(alpha: 0.03)),
+                ),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 42,
+                      height: 42,
+                      decoration: BoxDecoration(
+                        color: isBuy ? const Color(0xFF00E676).withValues(alpha: 0.1) : Colors.redAccent.withValues(alpha: 0.1),
+                        shape: BoxShape.circle,
+                      ),
+                      child: Icon(
+                        isBuy ? Icons.arrow_upward : Icons.arrow_downward,
+                        color: isBuy ? const Color(0xFF00E676) : Colors.redAccent,
+                        size: 20,
+                      ),
+                    ),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('\\$symbol • \\${type.split("_").last}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
+                          const SizedBox(height: 2),
+                          Text('\\$vol lotes @ \\${p['openPrice'] ?? '-'}', style: const TextStyle(color: Colors.white54, fontSize: 12)),
+                          const SizedBox(height: 1),
+                          Text(
+                            'SL \\${p['stopLoss'] ?? '-'} | TP \\${p['takeProfit'] ?? '-'}',
+                            style: const TextStyle(color: Colors.white24, fontSize: 10),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Text(
+                          '\\${profit >= 0 ? "+" : ""}\\\$\\${profit.toStringAsFixed(2)}',
+                          style: TextStyle(
+                            color: profit >= 0 ? const Color(0xFF00E676) : Colors.redAccent,
+                            fontWeight: FontWeight.bold,
+                            fontSize: 14,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        GestureDetector(
+                          onTap: id.isEmpty ? null : () => _close(id),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                            decoration: BoxDecoration(
+                              color: Colors.redAccent.withValues(alpha: 0.1),
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: const Text('CERRAR', style: TextStyle(color: Colors.redAccent, fontSize: 9, fontWeight: FontWeight.bold)),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              );
+            }),
+        ],
+      ),
+    );
+  }
+}
+
+class SettingsScreen extends StatefulWidget {
+  final BotConfig config;
+  final ValueChanged<BotConfig> onSaved;
+  const SettingsScreen({super.key, required this.config, required this.onSaved});
+  @override
+  State<SettingsScreen> createState() => _SettingsScreenState();
+}
+
+class _SettingsScreenState extends State<SettingsScreen> {
+  late final TextEditingController _urlCtrl, _secretCtrl, _lotsCtrl;
+  bool _obscureSecret = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _urlCtrl = TextEditingController(text: widget.config.workerUrl);
+    _secretCtrl = TextEditingController(text: widget.config.bridgeSecret);
+    _lotsCtrl = TextEditingController(text: widget.config.defaultLots.toString());
+  }
+
+  Future<void> _save() async {
+    final updated = BotConfig(
+      workerUrl: _urlCtrl.text,
+      bridgeSecret: _secretCtrl.text,
+      defaultLots: double.tryParse(_lotsCtrl.text) ?? 0.01,
+    );
+    await updated.save();
+    widget.onSaved(updated);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Sincronizado con éxito'),
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListView(
+      padding: const EdgeInsets.all(24),
+      children: [
+        const Text(
+          'CONFIGURACIÓN',
+          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: Colors.white38, letterSpacing: 1.2),
+        ),
+        const SizedBox(height: 20),
+        TextField(
+          controller: _urlCtrl,
+          decoration: InputDecoration(
+            labelText: 'URL de Cloudflare Worker',
+            hintText: 'https://tu-bot.workers.dev',
+            filled: true,
+            fillColor: const Color(0xFF161920),
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
+          ),
+        ),
+        const SizedBox(height: 16),
+        TextField(
+          controller: _secretCtrl,
+          obscureText: _obscureSecret,
+          decoration: InputDecoration(
+            labelText: 'Bridge Secret',
+            filled: true,
+            fillColor: const Color(0xFF161920),
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
+            suffixIcon: IconButton(
+              icon: Icon(_obscureSecret ? Icons.visibility : Icons.visibility_off, color: Colors.white38),
+              onPressed: () => setState(() => _obscureSecret = !_obscureSecret),
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
+        TextField(
+          controller: _lotsCtrl,
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          decoration: InputDecoration(
+            labelText: 'Lotaje por defecto',
+            filled: true,
+            fillColor: const Color(0xFF161920),
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
+          ),
+        ),
+        const SizedBox(height: 24),
+        SizedBox(
+          height: 48,
+          child: FilledButton(
+            onPressed: _save,
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xFFD4AF37),
+              foregroundColor: Colors.black87,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+            ),
+            child: const Text('Guardar y Sincronizar', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+EOF
+
+      - name: Build release APK
+        run: flutter build apk --release
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-release-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
